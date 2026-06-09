@@ -245,6 +245,9 @@ def fill_block(heading: str, body: list[str], act: dict[str, Any]) -> Block:
     new_heading = heading.replace(
         PLACEHOLDER, format_time_of_day(act["start_date_local"])
     )
+    activity_id = act.get("id")
+    public_url = public_url = f"https://strava.com/activities/{activity_id}"
+    print(f"Public url: {public_url}")
     description = (act.get("description") or "").strip()
     new_body: list[str] = []
     for line in body:
@@ -253,6 +256,8 @@ def fill_block(heading: str, body: list[str], act: dict[str, Any]) -> Block:
             new_body.append(render_data_line(act) + newline)
         elif description and line.strip() == "- Description":
             indent = line[: len(line) - len(line.lstrip())]
+            # add link to strava activity
+            new_body.append(f"{indent}- {public_url}" + newline)
             # Each non-empty line of the Strava description becomes its own
             # bullet at the same indent level. The first line keeps the
             # "Description:" label; subsequent lines become bare bullets.
@@ -260,6 +265,10 @@ def fill_block(heading: str, body: list[str], act: dict[str, Any]) -> Block:
             new_body.append(f"{indent}- {desc_lines[0]}" + newline)
             for extra in desc_lines[1:]:
                 new_body.append(f"{indent}- {extra}" + newline)
+        elif line.strip() == "- Description":
+            indent = line[: len(line) - len(line.lstrip())]
+            # add link to strava activity
+            new_body.append(f"{indent}- {public_url}" + newline)
         else:
             new_body.append(line)
     return new_heading, new_body
