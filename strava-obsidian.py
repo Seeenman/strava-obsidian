@@ -10,7 +10,8 @@ directory.
 
 If the file does not yet exist it is created empty; only blocks for activity
 types that actually occurred are added. If the file already exists, any
-`[time of day]` placeholders are filled and extra activities are appended.
+`[time of day]` placeholders are filled and extra activities are added.
+Activity blocks are then ordered by start time.
 
 Usage:
     python strava-obsidian.py                                 # today, current dir
@@ -23,6 +24,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import os
+import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -39,6 +41,11 @@ METERS_PER_MILE = 1609.344
 METERS_PER_FOOT = 0.3048
 
 PLACEHOLDER = "[time of day]"
+DESCRIPTION_BULLET = "- Description"
+
+# A filled heading's time of day, e.g. the "2:33PM" in "# Run 2:33PM #long_run".
+TIME_OF_DAY_RE = re.compile(r"\b\d{1,2}:\d{2}[AP]M\b")
+TIME_OF_DAY_FORMAT = "%I:%M%p"
 
 
 # --- Activity kinds ---------------------------------------------------------
@@ -50,6 +57,8 @@ class ActivityKind:
     heading_prefix: str              # "# Run", "# Bike", "# #Strength"
     sport_keywords: tuple[str, ...]  # match Strava's sport_type substring
     template_lines: tuple[str, ...]  # heading + body lines for fresh blocks
+    # Strava `workout_type` value -> tag appended to the heading.
+    workout_tags: tuple[tuple[int, str], ...] = ()
 
     def matches_activity(self, act: dict[str, Any]) -> bool:
         s = act.get("sport_type") or act.get("type") or ""
@@ -58,16 +67,23 @@ class ActivityKind:
     def matches_heading(self, heading: str) -> bool:
         return heading.startswith(self.heading_prefix)
 
+    def workout_tag(self, act: dict[str, Any]) -> str | None:
+        return dict(self.workout_tags).get(act.get("workout_type"))
+
     @property
-    def has_description(self) -> bool:
-        """True if this kind's template has a `- Description` bullet to fill."""
-        return any("- Description" in line for line in self.template_lines)
+    def description_indent(self) -> str | None:
+        """Indent of the template's `- Description` bullet, or None if absent."""
+        for line in self.template_lines:
+            if line.strip() == DESCRIPTION_BULLET:
+                return line[: len(line) - len(line.lstrip())]
+        return None
 
 
-# Body shared by Run and Bike. Strength has no body — just a heading line.
+# Body shared by Run and Bike: the stats line, then the link / description /
+# private-note bullets nested under it.
 _RUN_BIKE_BODY = (
     "- 📏 mi, ⏱️, ⛰️ ft, ↔️❤️ bpm, ⬆️❤️ bpm\n",
-    "\t- Description\n",
+    f"\t{DESCRIPTION_BULLET}\n",
 )
 
 KINDS: tuple[ActivityKind, ...] = (
@@ -75,6 +91,8 @@ KINDS: tuple[ActivityKind, ...] = (
         name="run", heading_prefix="# Run",
         sport_keywords=("Run",),
         template_lines=("# Run [time of day]\n", *_RUN_BIKE_BODY),
+        # Strava run workout_type: 0 default, 1 race, 2 long run, 3 workout.
+        workout_tags=((2, "#long_run"), (3, "#runworkout")),
     ),
     ActivityKind(
         name="bike", heading_prefix="# Bike",
@@ -82,9 +100,12 @@ KINDS: tuple[ActivityKind, ...] = (
         template_lines=("# Bike [time of day]\n", *_RUN_BIKE_BODY),
     ),
     ActivityKind(
+        # No stats line, so the link / description / private-note bullets sit
+        # at the top level. Strava's set/rep tracker isn't exposed by the
+        # public API, so the description is the only source of exercise data.
         name="strength", heading_prefix="# #Strength",
         sport_keywords=("WeightTraining",),
-        template_lines=("# #Strength [time of day]\n",),
+        template_lines=("# #Strength [time of day]\n", f"{DESCRIPTION_BULLET}\n"),
     ),
 )
 
@@ -240,38 +261,81 @@ def render_blocks(blocks: list[Block]) -> str:
     return "".join(out)
 
 
-def fill_block(heading: str, body: list[str], act: dict[str, Any]) -> Block:
-    """Fill `[time of day]`, the 📏 data line, and the Description bullet."""
-    new_heading = heading.replace(
-        PLACEHOLDER, format_time_of_day(act["start_date_local"])
-    )
+def _nonempty_lines(text: str | None) -> list[str]:
+    return [s.strip() for s in (text or "").splitlines() if s.strip()]
+
+
+def render_notes(act: dict[str, Any], indent: str) -> list[str]:
+    """Bullets (without trailing newlines) for the activity link, each line
+    of the public description, and the private note.
+
+    The private note's first line goes on a labeled bullet; any further lines
+    are nested beneath it so they stay distinguishable from the description.
+    """
     activity_id = act.get("id")
-    public_url = public_url = f"https://strava.com/activities/{activity_id}"
+    public_url = f"https://strava.com/activities/{activity_id}"
     print(f"Public url: {public_url}")
-    description = (act.get("description") or "").strip()
+    lines = [f"{indent}- {public_url}"]
+    lines += [f"{indent}- {s}" for s in _nonempty_lines(act.get("description"))]
+    private = _nonempty_lines(act.get("private_note"))
+    if private:
+        lines.append(f"{indent}- notes: {private[0]}")
+        lines += [f"{indent}\t- {s}" for s in private[1:]]
+    return lines
+
+
+def fill_block(
+    heading: str, body: list[str], act: dict[str, Any], kind: ActivityKind
+) -> Block:
+    """Fill `[time of day]` (plus any workout tag), the 📏 data line, and the
+    `- Description` bullet.
+
+    If the body has no `- Description` bullet — e.g. a bare
+    `# #Strength [time of day]` heading from a daily-note template — the notes
+    are added at the end of the body, at the indent the kind's own template
+    uses.
+    """
+    time_text = format_time_of_day(act["start_date_local"])
+    tag = kind.workout_tag(act)
+    if tag:
+        time_text += f" {tag}"
+    new_heading = heading.replace(PLACEHOLDER, time_text)
+
     new_body: list[str] = []
+    wrote_notes = False
     for line in body:
         newline = "\n" if line.endswith("\n") else ""
         if "📏" in line:
             new_body.append(render_data_line(act) + newline)
-        elif description and line.strip() == "- Description":
+        elif line.strip() == DESCRIPTION_BULLET:
             indent = line[: len(line) - len(line.lstrip())]
-            # add link to strava activity
-            new_body.append(f"{indent}- {public_url}" + newline)
-            # Each non-empty line of the Strava description becomes its own
-            # bullet at the same indent level. The first line keeps the
-            # "Description:" label; subsequent lines become bare bullets.
-            desc_lines = [s.strip() for s in description.splitlines() if s.strip()]
-            new_body.append(f"{indent}- {desc_lines[0]}" + newline)
-            for extra in desc_lines[1:]:
-                new_body.append(f"{indent}- {extra}" + newline)
-        elif line.strip() == "- Description":
-            indent = line[: len(line) - len(line.lstrip())]
-            # add link to strava activity
-            new_body.append(f"{indent}- {public_url}" + newline)
+            new_body.extend(n + newline for n in render_notes(act, indent))
+            wrote_notes = True
         else:
             new_body.append(line)
+
+    if not wrote_notes and kind.description_indent is not None:
+        # Insert before any trailing blank lines so spacing between blocks
+        # is preserved.
+        end = len(new_body)
+        while end > 0 and not new_body[end - 1].strip():
+            end -= 1
+        new_body[end:end] = [
+            n + "\n" for n in render_notes(act, kind.description_indent)
+        ]
     return new_heading, new_body
+
+
+def heading_time(heading: str) -> str | None:
+    """The time of day in a filled heading, e.g. "2:33PM" from
+    "# Run 2:33PM #long_run". None for placeholder or non-activity headings.
+    """
+    m = TIME_OF_DAY_RE.search(heading)
+    return m.group(0) if m else None
+
+
+def is_activity_heading(heading: str) -> bool:
+    return any(k.matches_heading(heading) for k in KINDS)
 
 
 def existing_times(blocks: list[Block], kind: ActivityKind) -> set[str]:
@@ -280,10 +344,9 @@ def existing_times(blocks: list[Block], kind: ActivityKind) -> set[str]:
     for heading, _ in blocks:
         if not kind.matches_heading(heading) or PLACEHOLDER in heading:
             continue
-        # Heading shape: "# Run 10:22AM", "# Bike 3:04PM", "# #Strength 4:30PM"
-        parts = heading.strip().rsplit(" ", 1)
-        if len(parts) == 2:
-            times.add(parts[1])
+        t = heading_time(heading)
+        if t:
+            times.add(t)
     return times
 
 
@@ -312,20 +375,21 @@ def fill_or_insert(
         if idx >= len(pending):
             break
         if kind.matches_heading(heading) and PLACEHOLDER in heading:
-            result[i] = fill_block(heading, body, pending[idx])
+            result[i] = fill_block(heading, body, pending[idx], kind)
             idx += 1
 
     # Pass 2: append fresh blocks built from the kind's template. Insert after
-    # the last existing block of this kind so same-kind blocks stay grouped;
-    # if there are none yet, fall back to appending at the end of the file.
+    # the last existing activity block (of any kind) so activities stay
+    # together; sort_by_time_of_day then puts them in chronological order. If
+    # there are no activity blocks yet, append at the end of the file.
     if idx < len(pending):
         insert_at = len(result)
         for i, (heading, _) in enumerate(result):
-            if kind.matches_heading(heading):
+            if is_activity_heading(heading):
                 insert_at = i + 1
         for act in pending[idx:]:
             block = fill_block(
-                kind.template_lines[0], list(kind.template_lines[1:]), act
+                kind.template_lines[0], list(kind.template_lines[1:]), act, kind
             )
             result.insert(insert_at, block)
             insert_at += 1
@@ -333,39 +397,68 @@ def fill_or_insert(
     return result
 
 
-def enrich_with_description(
+def sort_by_time_of_day(blocks: list[Block]) -> list[Block]:
+    """Reorder filled activity blocks chronologically by start time.
+
+    Only blocks whose heading is an activity heading with a time get moved,
+    and they're shuffled among the positions they already occupy — so the
+    preamble, non-activity headings (e.g. `# Notes`), and still-unfilled
+    `[time of day]` placeholders stay where they are. The sort is stable, so
+    activities with the same start time keep their relative order.
+    """
+    slots = [
+        i for i, (heading, _) in enumerate(blocks)
+        if is_activity_heading(heading) and heading_time(heading)
+    ]
+
+    def start_time(block: Block) -> dt.time:
+        t = heading_time(block[0]) or ""
+        return dt.datetime.strptime(t, TIME_OF_DAY_FORMAT).time()
+
+    ordered = sorted((blocks[i] for i in slots), key=start_time)
+    result = list(blocks)
+    for i, block in zip(slots, ordered):
+        result[i] = block
+    return result
+
+
+def enrich_with_detail(
     activities: list[dict[str, Any]],
     blocks: list[Block],
     access_token: str,
 ) -> None:
-    """Mutate `activities` in place, attaching Strava's free-form `description`.
+    """Mutate `activities` in place, attaching Strava's free-form
+    `description` and `private_note`.
 
-    Description is only on the DetailedActivity schema, so each lookup costs
-    one extra API call. We skip:
-      - kinds whose template has no `- Description` bullet (Strength)
-      - activities already logged in `blocks` (idempotent re-runs cost nothing)
+    Both are only on the DetailedActivity schema (and `private_note` is only
+    returned to the activity's owner), so each lookup costs one extra API
+    call. Activities already logged in `blocks` are skipped, so idempotent
+    re-runs cost nothing.
     """
     for act in activities:
         kind = next((k for k in KINDS if k.matches_activity(act)), None)
-        if kind is None or not kind.has_description:
+        if kind is None or kind.description_indent is None:
             continue
         if format_time_of_day(act["start_date_local"]) in existing_times(blocks, kind):
             continue
         detail = fetch_activity_detail(access_token, act["id"])
         act["description"] = detail.get("description")
+        act["private_note"] = detail.get("private_note")
+        act["workout_type"] = detail.get("workout_type", act.get("workout_type"))
 
 
 def integrate_activities(
     blocks: list[Block], activities: list[dict[str, Any]]
 ) -> list[Block]:
-    """Place each activity into the right kind's block(s), preserving order."""
+    """Place each activity into the right kind's block(s), then order all
+    activity blocks by start time."""
     for kind in KINDS:
         same_kind = sorted(
             [a for a in activities if kind.matches_activity(a)],
             key=lambda a: a.get("start_date_local", ""),
         )
         blocks = fill_or_insert(blocks, same_kind, kind)
-    return blocks
+    return sort_by_time_of_day(blocks)
 
 
 # --- Entry point ------------------------------------------------------------
@@ -426,9 +519,10 @@ def main() -> int:
         lines = []
 
     blocks = parse_blocks(lines)
-    # Fetch DetailedActivity (for description) only for activities we're
-    # actually going to write — keeps idempotent re-runs free of extra calls.
-    enrich_with_description(activities, blocks, access_token)
+    # Fetch DetailedActivity (for description / private note) only for
+    # activities we're actually going to write — keeps idempotent re-runs
+    # free of extra calls.
+    enrich_with_detail(activities, blocks, access_token)
     blocks = integrate_activities(blocks, activities)
 
     with open(log_path, "w", encoding="utf-8") as f:

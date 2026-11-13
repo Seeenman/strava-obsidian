@@ -13,29 +13,45 @@ file named `log-<year>-<month>-<day>-<dayofweek>.md` (e.g.
 `log-2026-05-27-Wed.md`) in the chosen directory.
 
 Each run or bike activity becomes a block with distance (mi), moving time,
-elevation gain (ft), and average / max heart rate. If the activity has a
-description on Strava, the first line of the description is appended to the
-`- Description` bullet and each additional non-empty line becomes its own
-bullet at the same indent level:
+elevation gain (ft), and average / max heart rate. The `- Description`
+bullet is replaced by a link to the activity, then one bullet per non-empty
+line of the Strava description, then a `notes:` bullet if the
+activity has a private note (any further lines of the note are nested under
+it):
 
 ```
-# Run 10:22AM
+# Run 10:22AM #runworkout
 - 📏8.21 mi, ⏱️56:13, ⛰️568 ft, ↔️❤️141 bpm, ⬆️❤️167 bpm
+	- https://strava.com/activities/123456789
 	- uphill trail tempo.
 	- 4x(3' on/3' off)
+	- notes: legs felt heavy
 ```
 
-Each weight-training activity becomes a heading line with just the start time:
+Runs tagged on Strava as a **Workout** get `#runworkout` appended to the
+heading; runs tagged as a **Long Run** get `#long_run`.
+
+Each weight-training activity becomes a heading with the start time,
+followed by the same link / description / private-note bullets at the top
+level:
 
 ```
-# #Strength 4:30PM
+# #Strength 4:50PM
+- https://strava.com/activities/123456789
+- Pull up 4x6
+- Barbell back squat 4x6@165
 ```
+
+Strava's built-in set/rep tracker isn't exposed by the public API, so the
+description you type on the activity is the only source of exercise data.
 
 If the log file does not yet exist, it is created and only blocks for
 activity types that actually occurred are added. If it already exists,
 `[time of day]` placeholders are filled in and any extra activities for the
-day are appended. Re-running the script on the same day is idempotent —
-activities whose start time is already in the file are skipped.
+day are added. Either way, activity blocks are then ordered by start time;
+other headings (e.g. `# Notes`) and still-unfilled placeholders stay where
+they are. Re-running the script on the same day is idempotent — activities
+whose start time is already in the file are skipped.
 
 The included `log-template.md` documents the block format. It is no longer
 read by the script (`strava-obsidian` uses templates baked into the code),
@@ -115,11 +131,11 @@ Wrote 3 activities (1 run, 1 bike, 1 strength) for 2026-05-27 to /…/log-2026-0
   substrings, so trail runs, virtual rides, e-bike rides, etc. all count.
 - Strava's rate limits are 200 requests / 15 min and 2000 / day. This tool
   uses roughly `2 + N` requests per run: one token refresh, one paginated
-  call to list the day's activities, plus one extra call per run/bike
-  activity to fetch its description (Strava's list endpoint doesn't include
-  the description, only the per-activity detail endpoint does). Weight-
-  training activities don't need the detail call. Idempotent re-runs skip
-  activities already in the file, so they don't repeat the detail calls.
+  call to list the day's activities, plus one extra call per activity to
+  fetch its description and private note (Strava's list endpoint doesn't
+  include them, only the per-activity detail endpoint does). Idempotent
+  re-runs skip activities already in the file, so they don't repeat the
+  detail calls.
 - Heart-rate fields render as empty if the activity wasn't recorded with a
   heart-rate sensor.
 
