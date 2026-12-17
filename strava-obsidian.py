@@ -16,6 +16,7 @@ Activity blocks are then ordered by start time.
 Usage:
     python strava-obsidian.py                                 # today, current dir
     python strava-obsidian.py --date 2026-05-27               # specific date
+    python strava-obsidian.py --date_range 2026-03-24 2026-06-09  # inclusive range
     python strava-obsidian.py --dir /path/to/vault            # output directory
     python strava-obsidian.py --date 2026-05-27 --dir ./logs  # both
 """
@@ -132,63 +133,70 @@ def refresh_access_token(client_id: str, client_secret: str, refresh_token: str)
     return token
 
 
-def fetch_activities_for_date(
-    access_token: str, target_date: dt.date
-) -> list[dict[str, Any]]:
-    """Return activities whose local start date equals target_date.
+def strava_get(
+    url: str, access_token: str, params: dict[str, Any] | None = None
+) -> requests.Response:
+    resp = requests.get(
+        url,
+        headers={"Authorization": f"Bearer {access_token}"},
+        params=params,
+        timeout=30,
+    )
+    resp.raise_for_status()
+    return resp
 
-    Uses a ±1-day UTC window on the API's after/before params so we don't
-    miss activities recorded in any timezone, then filters by local date.
+
+def local_start_date(act: dict[str, Any]) -> dt.date | None:
+    s = act.get("start_date_local") or ""
+    try:
+        return dt.datetime.fromisoformat(s.rstrip("Z")).date()
+    except ValueError:
+        return None
+
+
+def fetch_activities_between(
+    access_token: str, first: dt.date, last: dt.date
+) -> list[dict[str, Any]]:
+    """Return activities whose local start date is in [first, last].
+
+    Uses a UTC window padded by a day on each side for the API's
+    after/before params so we don't miss activities recorded in any
+    timezone, then filters by local date.
     """
     start = dt.datetime.combine(
-        target_date - dt.timedelta(days=1), dt.time.min, tzinfo=dt.timezone.utc
+        first - dt.timedelta(days=1), dt.time.min, tzinfo=dt.timezone.utc
     )
     end = dt.datetime.combine(
-        target_date + dt.timedelta(days=1), dt.time.max, tzinfo=dt.timezone.utc
+        last + dt.timedelta(days=1), dt.time.max, tzinfo=dt.timezone.utc
     )
     base_params = {
         "after": int(start.timestamp()),
         "before": int(end.timestamp()),
-        "per_page": 100,
+        "per_page": 200,  # Strava's max page size
     }
 
     activities: list[dict[str, Any]] = []
     page = 1
     while True:
-        resp = requests.get(
-            ACTIVITIES_URL,
-            headers={"Authorization": f"Bearer {access_token}"},
-            params={**base_params, "page": page},
-            timeout=30,
-        )
-        resp.raise_for_status()
-        batch = resp.json()
+        batch = strava_get(
+            ACTIVITIES_URL, access_token, {**base_params, "page": page}
+        ).json()
         if not batch:
             break
         activities.extend(batch)
         page += 1
 
-    def started_on_target_date(a: dict[str, Any]) -> bool:
-        s = a.get("start_date_local") or ""
-        try:
-            return dt.datetime.fromisoformat(s.rstrip("Z")).date() == target_date
-        except ValueError:
-            return False
-
-    return [a for a in activities if started_on_target_date(a)]
+    return [
+        a for a in activities
+        if (d := local_start_date(a)) is not None and first <= d <= last
+    ]
 
 
 def fetch_activity_detail(access_token: str, activity_id: int) -> dict[str, Any]:
     """Fetch one activity's DetailedActivity. Needed for fields like
     `description` that aren't included in the list endpoint's SummaryActivity.
     """
-    resp = requests.get(
-        f"{ACTIVITY_URL}/{activity_id}",
-        headers={"Authorization": f"Bearer {access_token}"},
-        timeout=30,
-    )
-    resp.raise_for_status()
-    return resp.json()
+    return strava_get(f"{ACTIVITY_URL}/{activity_id}", access_token).json()
 
 
 # --- Formatting -------------------------------------------------------------
@@ -463,53 +471,13 @@ def integrate_activities(
 
 # --- Entry point ------------------------------------------------------------
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--date", help="date in YYYY-MM-DD format (default: today)",
-    )
-    parser.add_argument(
-        "--dir", default=".",
-        help="directory for the log file (default: current directory)",
-    )
-    args = parser.parse_args()
-
-    if args.date:
-        try:
-            target_date = dt.date.fromisoformat(args.date)
-        except ValueError:
-            print(
-                f"ERROR: invalid date {args.date!r}, expected YYYY-MM-DD",
-                file=sys.stderr,
-            )
-            return 1
-    else:
-        target_date = dt.date.today()
-
-    script_dir = Path(__file__).resolve().parent
-    load_dotenv(dotenv_path=script_dir / ".env")
-    creds = {
-        v: os.getenv(v) for v in
-        ("STRAVA_CLIENT_ID", "STRAVA_CLIENT_SECRET", "STRAVA_REFRESH_TOKEN")
-    }
-    missing = [k for k, v in creds.items() if not v]
-    if missing:
-        print(f"ERROR: missing env vars: {', '.join(missing)}", file=sys.stderr)
-        print("Run authorize.py to obtain a refresh token.", file=sys.stderr)
-        return 1
-
-    access_token = refresh_access_token(
-        creds["STRAVA_CLIENT_ID"],
-        creds["STRAVA_CLIENT_SECRET"],
-        creds["STRAVA_REFRESH_TOKEN"],
-    )
-    activities = [
-        a for a in fetch_activities_for_date(access_token, target_date)
-        if any(k.matches_activity(a) for k in KINDS)
-    ]
-
-    out_dir = Path(args.dir).expanduser()
-    out_dir.mkdir(parents=True, exist_ok=True)
+def write_day_log(
+    target_date: dt.date,
+    activities: list[dict[str, Any]],
+    out_dir: Path,
+    access_token: str,
+) -> Path:
+    """Fill or create one day's log file with that day's activities."""
     log_path = out_dir / f"log-{target_date.strftime('%Y-%m-%d-%a')}.md"
 
     if log_path.exists():
@@ -534,8 +502,89 @@ def main() -> int:
     )
     print(
         f"Wrote {len(activities)} activities ({summary}) "
-        f"for {target_date} to {log_path}"
+        f"for {target_date} to {log_path}",
+        flush=True,
     )
+    return log_path
+
+
+def iso_date(s: str) -> dt.date:
+    try:
+        return dt.date.fromisoformat(s)
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"invalid date {s!r}, expected YYYY-MM-DD"
+        ) from None
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    when = parser.add_mutually_exclusive_group()
+    when.add_argument(
+        "--date", type=iso_date,
+        help="date in YYYY-MM-DD format (default: today)",
+    )
+    when.add_argument(
+        "--date_range", "--date-range", nargs=2, type=iso_date,
+        metavar=("START", "END"),
+        help="inclusive range of dates, each YYYY-MM-DD; one log file is "
+             "written per day that has activities",
+    )
+    parser.add_argument(
+        "--dir", default=".",
+        help="directory for the log file (default: current directory)",
+    )
+    args = parser.parse_args()
+
+    if args.date_range:
+        first, last = args.date_range
+        if first > last:
+            parser.error(f"--date_range START ({first}) is after END ({last})")
+    else:
+        first = last = args.date or dt.date.today()
+
+    script_dir = Path(__file__).resolve().parent
+    load_dotenv(dotenv_path=script_dir / ".env")
+    creds = {
+        v: os.getenv(v) for v in
+        ("STRAVA_CLIENT_ID", "STRAVA_CLIENT_SECRET", "STRAVA_REFRESH_TOKEN")
+    }
+    missing = [k for k, v in creds.items() if not v]
+    if missing:
+        print(f"ERROR: missing env vars: {', '.join(missing)}", file=sys.stderr)
+        print("Run authorize.py to obtain a refresh token.", file=sys.stderr)
+        return 1
+
+    access_token = refresh_access_token(
+        creds["STRAVA_CLIENT_ID"],
+        creds["STRAVA_CLIENT_SECRET"],
+        creds["STRAVA_REFRESH_TOKEN"],
+    )
+    out_dir = Path(args.dir).expanduser()
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    # One list call (paginated) covers the whole range; group by local date.
+    by_date: dict[dt.date, list[dict[str, Any]]] = {}
+    for a in fetch_activities_between(access_token, first, last):
+        if any(k.matches_activity(a) for k in KINDS):
+            by_date.setdefault(local_start_date(a), []).append(a)
+
+    if not args.date_range:
+        # Single day: always write the file, even if there are no activities.
+        by_date.setdefault(first, [])
+
+    total = 0
+    for day in sorted(by_date):
+        write_day_log(day, by_date[day], out_dir, access_token)
+        total += len(by_date[day])
+
+    if args.date_range:
+        print(
+            f"Done: {total} activities across {len(by_date)} days "
+            f"from {first} to {last}"
+        )
     return 0
 
 

@@ -106,6 +106,7 @@ ln -s "$(pwd)/strava-obsidian" ~/.local/bin/strava-obsidian
 ```
 strava-obsidian                                  # today, into current directory
 strava-obsidian --date 2026-05-27                # a specific date
+strava-obsidian --date_range 2026-03-24 2026-06-09  # every day in a range
 strava-obsidian --dir ~/vault/daily              # write into a chosen directory
 strava-obsidian --date 2026-05-27 --dir ~/vault/daily
 ```
@@ -113,6 +114,11 @@ strava-obsidian --date 2026-05-27 --dir ~/vault/daily
 Arguments:
 
 - `--date` — date in `YYYY-MM-DD` format. Defaults to today.
+- `--date_range START END` (or `--date-range`) — inclusive range of dates,
+  each `YYYY-MM-DD`; can't be combined with `--date`. One log file is
+  written per day that has activities; days without any are skipped (no
+  empty files). Handy for backfilling — days already logged are skipped
+  without extra API calls.
 - `--dir`  — directory the log file is read from / written to. Defaults to
   the current directory. Created if it doesn't exist.
 
